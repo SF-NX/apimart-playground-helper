@@ -1,0 +1,1261 @@
+// ==UserScript==
+// @name         APIMart Playground 快捷键粘贴上传图片 & 跨模型暂存恢复
+// @namespace    https://apimart.ai/
+// @version      1.4.0
+// @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴剪贴板图片上传，支持跨模型捕获/释放提示词与多张参考图，并支持悬浮按钮拖拽与贴边自动隐藏
+// @author       SF-NX
+// @homepageURL  https://github.com/SF-NX/apimart-playground-helper
+// @supportURL   https://github.com/SF-NX/apimart-playground-helper/issues
+// @downloadURL  https://raw.githubusercontent.com/SF-NX/apimart-playground-helper/main/apimart-playground-paste-image.user.js
+// @updateURL    https://raw.githubusercontent.com/SF-NX/apimart-playground-helper/main/apimart-playground-paste-image.user.js
+// @match        https://apimart.ai/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const STYLE_ID = 'apimart-helper-styles';
+  const TOAST_ID = 'apimart-paste-upload-toast';
+  const BAR_ID = 'apimart-snapshot-toolbar';
+  const POS_STORAGE_KEY = 'apimart_helper_toolbar_pos_v1';
+  const EDGE_SNAP_THRESHOLD = 48;
+
+  /**
+   * 跨模型暂存快照（存于内存，切换模型不会丢失）
+   * @type {{ prompt: string, systemPrompt: string, images: Array<{ kind: 'file', file: File } | { kind: 'url', url: string }> } | null}
+   */
+  let snapshot = null;
+  let isRestoring = false;
+  let captureFlashTimer = null;
+  let suppressClickUntil = 0;
+  let lastMouseX = null;
+  let lastMouseY = null;
+
+  // 悬浮栏位置状态
+  let barState = {
+    dock: 'right', // 'right' | 'left' | 'none'
+    top: null, // px from top
+    left: null, // px from left (when dock === 'none')
+  };
+
+  const ICONS = {
+    grip:
+      '<svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" opacity="0.45"><circle cx="2.5" cy="2.5" r="1.2"/><circle cx="7.5" cy="2.5" r="1.2"/><circle cx="2.5" cy="7" r="1.2"/><circle cx="7.5" cy="7" r="1.2"/><circle cx="2.5" cy="11.5" r="1.2"/><circle cx="7.5" cy="11.5" r="1.2"/></svg>',
+    capture:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>',
+    release:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+    check:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    close:
+      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    alert:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+    spinner:
+      '<svg class="amh-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
+  };
+
+  function isPlaygroundPage() {
+    return /\/playground(\/|$)/i.test(window.location.pathname);
+  }
+
+  function loadBarState() {
+    try {
+      const raw = localStorage.getItem(POS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          barState = {
+            dock: ['left', 'right', 'none'].includes(parsed.dock)
+              ? parsed.dock
+              : 'right',
+            top: typeof parsed.top === 'number' ? parsed.top : null,
+            left: typeof parsed.left === 'number' ? parsed.left : null,
+          };
+        }
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function saveBarState() {
+    try {
+      localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(barState));
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function injectStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+      @keyframes amh-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      .amh-spin {
+        animation: amh-spin 0.8s linear infinite;
+      }
+
+      /* 悬浮胶囊工具栏（支持浅/深色自动适配、拖拽与贴边自动隐藏） */
+      #${BAR_ID} {
+        --amh-bg: rgba(255, 255, 255, 0.86);
+        --amh-border: rgba(15, 23, 42, 0.11);
+        --amh-shadow: 0 8px 28px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06);
+        --amh-text: #18181b;
+        --amh-muted: rgba(24, 24, 27, 0.38);
+        --amh-hover: rgba(24, 24, 27, 0.06);
+        --amh-divider: rgba(24, 24, 27, 0.10);
+        --amh-accent: #2563eb;
+        --amh-accent-hover: #1d4ed8;
+        --amh-accent-shadow: 0 2px 10px rgba(37, 99, 235, 0.28);
+        --amh-badge-bg: rgba(255, 255, 255, 0.22);
+        --amh-edge-bar: rgba(24, 24, 27, 0.25);
+
+        position: fixed;
+        z-index: 99999;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 5px 6px;
+        border-radius: 9999px;
+        background: var(--amh-bg);
+        border: 1px solid var(--amh-border);
+        box-shadow: var(--amh-shadow);
+        backdrop-filter: blur(14px) saturate(160%);
+        -webkit-backdrop-filter: blur(14px) saturate(160%);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+        user-select: none;
+        touch-action: none;
+        transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+                    border-radius 0.22s ease,
+                    box-shadow 0.2s ease,
+                    opacity 0.2s ease;
+      }
+
+      html.dark #${BAR_ID},
+      [data-theme="dark"] #${BAR_ID} {
+        --amh-bg: rgba(24, 24, 27, 0.84);
+        --amh-border: rgba(255, 255, 255, 0.12);
+        --amh-shadow: 0 10px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        --amh-text: #f4f4f5;
+        --amh-muted: rgba(244, 244, 245, 0.34);
+        --amh-hover: rgba(255, 255, 255, 0.09);
+        --amh-divider: rgba(255, 255, 255, 0.12);
+        --amh-accent: #3b82f6;
+        --amh-accent-hover: #2563eb;
+        --amh-accent-shadow: 0 2px 12px rgba(59, 130, 246, 0.35);
+        --amh-badge-bg: rgba(255, 255, 255, 0.20);
+        --amh-edge-bar: rgba(244, 244, 245, 0.32);
+      }
+
+      #${BAR_ID}.is-dragging {
+        transition: none !important;
+        cursor: grabbing !important;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.25);
+      }
+
+      /* 贴右边自动隐藏 */
+      #${BAR_ID}.is-docked-right {
+        right: 0 !important;
+        left: auto !important;
+        border-radius: 9999px 0 0 9999px;
+        border-right: none;
+        transform: translateX(calc(100% - 18px));
+        opacity: 0.78;
+      }
+
+      #${BAR_ID}.is-docked-right:hover,
+      #${BAR_ID}.is-docked-right.is-expanded {
+        border-radius: 9999px;
+        border-right: 1px solid var(--amh-border);
+        transform: translateX(-10px);
+        opacity: 1;
+      }
+
+      /* 贴左边自动隐藏 */
+      #${BAR_ID}.is-docked-left {
+        left: 0 !important;
+        right: auto !important;
+        border-radius: 0 9999px 9999px 0;
+        border-left: none;
+        transform: translateX(calc(-100% + 18px));
+        opacity: 0.78;
+      }
+
+      #${BAR_ID}.is-docked-left:hover,
+      #${BAR_ID}.is-docked-left.is-expanded {
+        border-radius: 9999px;
+        border-left: 1px solid var(--amh-border);
+        transform: translateX(10px);
+        opacity: 1;
+      }
+
+      /* 贴边露出的微弱指示条（有暂存时亮蓝色提示） */
+      #${BAR_ID} .amh-edge-indicator {
+        display: none;
+        width: 4px;
+        height: 18px;
+        border-radius: 9999px;
+        background: var(--amh-edge-bar);
+        flex-shrink: 0;
+        transition: background 0.2s ease, opacity 0.2s ease;
+      }
+
+      #${BAR_ID}.has-snapshot .amh-edge-indicator {
+        background: var(--amh-accent);
+        box-shadow: 0 0 8px var(--amh-accent);
+      }
+
+      #${BAR_ID}.is-docked-right .amh-edge-indicator-left {
+        display: block;
+        margin-left: 2px;
+        margin-right: 2px;
+      }
+
+      #${BAR_ID}.is-docked-left .amh-edge-indicator-right {
+        display: block;
+        margin-left: 2px;
+        margin-right: 2px;
+      }
+
+      #${BAR_ID}.is-docked-right:hover .amh-edge-indicator,
+      #${BAR_ID}.is-docked-right.is-expanded .amh-edge-indicator,
+      #${BAR_ID}.is-docked-left:hover .amh-edge-indicator,
+      #${BAR_ID}.is-docked-left.is-expanded .amh-edge-indicator {
+        display: none;
+      }
+
+      #${BAR_ID} .amh-grip {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 28px;
+        color: var(--amh-text);
+        cursor: grab;
+        flex-shrink: 0;
+      }
+
+      #${BAR_ID} .amh-grip:active {
+        cursor: grabbing;
+      }
+
+      #${BAR_ID} .amh-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 12px;
+        border: none;
+        border-radius: 9999px;
+        background: transparent;
+        color: var(--amh-text);
+        font-size: 12.5px;
+        font-weight: 500;
+        letter-spacing: 0.01em;
+        line-height: 1;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.16s ease, color 0.16s ease, transform 0.12s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+      }
+
+      #${BAR_ID} .amh-btn:hover:not(:disabled) {
+        background: var(--amh-hover);
+      }
+
+      #${BAR_ID} .amh-btn:active:not(:disabled) {
+        transform: scale(0.96);
+      }
+
+      #${BAR_ID} .amh-btn-capture.is-flashed {
+        color: #10b981;
+      }
+
+      #${BAR_ID} .amh-divider {
+        width: 1px;
+        height: 16px;
+        background: var(--amh-divider);
+        margin: 0 2px;
+        flex-shrink: 0;
+      }
+
+      #${BAR_ID} .amh-btn-release:disabled {
+        color: var(--amh-muted);
+        cursor: not-allowed;
+      }
+
+      #${BAR_ID} .amh-btn-release.is-ready {
+        background: var(--amh-accent);
+        color: #ffffff;
+        box-shadow: var(--amh-accent-shadow);
+      }
+
+      #${BAR_ID} .amh-btn-release.is-ready:hover:not(:disabled) {
+        background: var(--amh-accent-hover);
+      }
+
+      #${BAR_ID} .amh-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 9999px;
+        background: var(--amh-badge-bg);
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+
+      #${BAR_ID} .amh-btn-clear {
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        color: var(--amh-muted);
+      }
+
+      #${BAR_ID} .amh-btn-clear:hover {
+        color: #ef4444;
+        background: rgba(239, 68, 68, 0.10) !important;
+      }
+
+      /* 底部居中毛玻璃 Toast，不与任何位置的悬浮栏冲突 */
+      #${TOAST_ID} {
+        position: fixed;
+        left: 50%;
+        bottom: 24px;
+        z-index: 100000;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        max-width: 380px;
+        padding: 9px 15px;
+        border-radius: 9999px;
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.4;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #f4f4f5;
+        background: rgba(24, 24, 27, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        pointer-events: none;
+        opacity: 0;
+        transform: translate(-50%, 10px) scale(0.97);
+        transition: opacity 0.2s ease, transform 0.2s ease;
+      }
+
+      #${TOAST_ID}.is-visible {
+        opacity: 1;
+        transform: translate(-50%, 0) scale(1);
+      }
+
+      #${TOAST_ID} .amh-toast-icon {
+        display: inline-flex;
+        flex-shrink: 0;
+        color: #34d399;
+      }
+
+      #${TOAST_ID}.is-error .amh-toast-icon {
+        color: #f87171;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function showToast(message, isError = false) {
+    injectStyles();
+    let toast = document.getElementById(TOAST_ID);
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = TOAST_ID;
+      toast.innerHTML =
+        '<span class="amh-toast-icon"></span><span class="amh-toast-text"></span>';
+      document.body.appendChild(toast);
+    }
+
+    const iconEl = toast.querySelector('.amh-toast-icon');
+    const textEl = toast.querySelector('.amh-toast-text');
+    iconEl.innerHTML = isError ? ICONS.alert : ICONS.check;
+    textEl.textContent = message;
+
+    toast.classList.toggle('is-error', isError);
+    toast.classList.add('is-visible');
+
+    clearTimeout(toast._hideTimer);
+    toast._hideTimer = setTimeout(() => {
+      toast.classList.remove('is-visible');
+    }, 2600);
+  }
+
+  // ==================== DOM & React 辅助函数 ====================
+
+  function isImageFileInput(input) {
+    if (!input || input.tagName !== 'INPUT' || input.type !== 'file') {
+      return false;
+    }
+    if (input.disabled) return false;
+
+    const accept = (input.getAttribute('accept') || '').toLowerCase();
+    if (!accept) return true;
+    return (
+      accept.includes('image') ||
+      accept.includes('*/*') ||
+      accept.trim() === '*' ||
+      /\.(png|jpe?g|webp|gif|bmp|avif)\b/i.test(accept)
+    );
+  }
+
+  function isRowSlotEmpty(input) {
+    const group = input.closest('[role="group"]');
+    if (!group) return true;
+
+    const buttons = Array.from(group.querySelectorAll('button'));
+    const hasDeleteBtn = buttons.some((b) =>
+      /^(删除|移除|remove|delete)$/i.test((b.textContent || '').trim())
+    );
+    if (hasDeleteBtn) return false;
+
+    const textInput = group.querySelector('input[data-slot="input"]');
+    if (textInput) {
+      return !textInput.disabled && !textInput.value.trim();
+    }
+    return !group.querySelector('img[src]');
+  }
+
+  function isComposerEnabled(input) {
+    const container =
+      input.closest('form, [role="group"], aside, main') || input.parentElement;
+    if (!container) return true;
+    const addFileBtn = container.querySelector(
+      'button[aria-label="添加文件"], button[aria-label="Add file"]'
+    );
+    if (addFileBtn && addFileBtn.disabled) {
+      return false;
+    }
+    return true;
+  }
+
+  function getAllImageFileInputs() {
+    return Array.from(document.querySelectorAll('input[type="file"]'))
+      .filter(isImageFileInput)
+      .filter(isComposerEnabled);
+  }
+
+  function getImageSlotStats() {
+    const all = getAllImageFileInputs();
+    const empty = all.filter(isRowSlotEmpty);
+    const filledCount = all.length - empty.length;
+    return { all, empty, filledCount, totalCount: all.length };
+  }
+
+  function findHoveredImageInput() {
+    if (lastMouseX === null || lastMouseY === null) return null;
+    const els = document.elementsFromPoint(lastMouseX, lastMouseY);
+    for (const el of els) {
+      const group = el.closest?.('[role="group"]');
+      if (!group) continue;
+      // 跳过外层包裹整个表单的父级 group，只匹配具体的单个参考图行
+      if (group.querySelector('[role="group"]')) continue;
+      const fileInput = group.querySelector('input[type="file"]');
+      if (isImageFileInput(fileInput) && isComposerEnabled(fileInput)) {
+        return fileInput;
+      }
+    }
+    return null;
+  }
+
+  function findTargetImageInput(eventTarget, requireEmpty = false) {
+    if (eventTarget instanceof Element) {
+      const activeGroup = eventTarget.closest('[role="group"]');
+      if (activeGroup && !activeGroup.querySelector('[role="group"]')) {
+        const groupInput = activeGroup.querySelector('input[type="file"]');
+        if (isImageFileInput(groupInput) && isRowSlotEmpty(groupInput)) {
+          return groupInput;
+        }
+      }
+    }
+
+    const { all, empty } = getImageSlotStats();
+    if (all.length === 0) return null;
+    if (empty.length > 0) return empty[0];
+    return requireEmpty ? null : all[all.length - 1];
+  }
+
+  function findPromptTextarea() {
+    return (
+      document.querySelector(
+        'aside textarea[data-slot="textarea"]:not([id$="-system-instruction"])'
+      ) ||
+      document.querySelector(
+        'textarea[data-slot="textarea"]:not([id$="-system-instruction"])'
+      ) ||
+      document.querySelector('aside textarea:not([id$="-system-instruction"])')
+    );
+  }
+
+  function findSystemPromptTextarea() {
+    return document.querySelector('textarea[id$="-system-instruction"]');
+  }
+
+  function getReactProps(el) {
+    if (!el) return null;
+    const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'));
+    return key ? el[key] : null;
+  }
+
+  function setNativeValue(el, value, triggerBlur = false) {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+
+    if (typeof el.focus === 'function') {
+      el.focus({ preventScroll: true });
+    }
+
+    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+      el._valueTracker.setValue('');
+    }
+
+    if (setter) {
+      setter.call(el, value);
+    } else {
+      el.value = value;
+    }
+
+    try {
+      el.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          data: value,
+          inputType: 'insertText',
+        })
+      );
+    } catch (_) {
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+    if (triggerBlur) {
+      if (typeof el.blur === 'function') el.blur();
+      el.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+      el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    }
+  }
+
+  function assignFilesToInput(input, files) {
+    const dt = new DataTransfer();
+    for (const file of files) {
+      dt.items.add(file);
+    }
+
+    if (input._valueTracker && typeof input._valueTracker.setValue === 'function') {
+      input._valueTracker.setValue('');
+    }
+
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'files'
+    )?.set;
+
+    if (nativeSetter) {
+      nativeSetter.call(input, dt.files);
+    } else {
+      input.files = dt.files;
+    }
+
+    input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  }
+
+  function triggerReactOnChangeFallback(el) {
+    const props = getReactProps(el);
+    if (props && typeof props.onChange === 'function') {
+      try {
+        props.onChange({
+          target: el,
+          currentTarget: el,
+          type: 'change',
+          bubbles: true,
+          preventDefault() {},
+          stopPropagation() {},
+          persist() {},
+        });
+        return true;
+      } catch (err) {
+        console.warn('[APIMart Helper] React onChange fallback 失败:', err);
+      }
+    }
+    return false;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /**
+   * 等待上一张图片生效（已填充槽位数或总槽位数增加）并出现下一个空闲槽位。
+   * 兼容 React 复用尾部空槽位 DOM 节点或创建新 DOM 节点两种渲染方式。
+   */
+  async function waitForNextEmptySlot(
+    prevFilledCount,
+    prevTotalCount,
+    timeoutMs = 5000
+  ) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const { empty, filledCount, totalCount } = getImageSlotStats();
+      if (
+        (filledCount > prevFilledCount || totalCount > prevTotalCount) &&
+        empty.length > 0
+      ) {
+        // 等一帧让 React 完成 onChange 后的 input.value 重置
+        await sleep(60);
+        const latest = getImageSlotStats();
+        if (latest.empty.length > 0) {
+          return latest.empty[0];
+        }
+      }
+      await sleep(50);
+    }
+    return null;
+  }
+
+  // ==================== 1. 快捷键粘贴上传图片 ====================
+
+  function extractPastedImages(clipboardData) {
+    if (!clipboardData) return [];
+
+    const files = [];
+    if (clipboardData.items && clipboardData.items.length > 0) {
+      for (const item of Array.from(clipboardData.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    } else if (clipboardData.files && clipboardData.files.length > 0) {
+      for (const file of Array.from(clipboardData.files)) {
+        if (file.type.startsWith('image/')) {
+          files.push(file);
+        }
+      }
+    }
+
+    return files.map((file, idx) => normalizePastedFile(file, idx));
+  }
+
+  function normalizePastedFile(file, index) {
+    const extMap = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/bmp': 'bmp',
+      'image/avif': 'avif',
+    };
+    const ext = extMap[file.type] || 'png';
+    const hasCustomName =
+      file.name && !/^image\.(png|jpe?g|webp|gif)$/i.test(file.name);
+    if (hasCustomName) return file;
+
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const ts =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+      `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const suffix = index > 0 ? `-${index + 1}` : '';
+    const filename = `paste-${ts}${suffix}.${ext}`;
+
+    return new File([file], filename, {
+      type: file.type || 'image/png',
+      lastModified: Date.now(),
+    });
+  }
+
+  async function handlePaste(event) {
+    if (!isPlaygroundPage()) return;
+
+    const images = extractPastedImages(event.clipboardData);
+    if (images.length === 0) return;
+
+    // 优先检测鼠标当前悬停的参考图输入框：若该槽位已有图片，则直接替换它而不是新增
+    const hoveredInput = findHoveredImageInput();
+    const isReplacingHovered = Boolean(
+      hoveredInput && !isRowSlotEmpty(hoveredInput)
+    );
+    const firstTarget = hoveredInput || findTargetImageInput(event.target, false);
+    if (!firstTarget) {
+      showToast('当前模型/页面未找到可用的图片上传框', true);
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    try {
+      const isRowBased = Boolean(firstTarget.closest('[role="group"]'));
+
+      if (isReplacingHovered) {
+        assignFilesToInput(firstTarget, [images[0]]);
+        showToast(`已替换当前槽位图片：${images[0].name}`);
+        return;
+      }
+
+      if (!isRowBased && firstTarget.multiple) {
+        assignFilesToInput(firstTarget, images);
+        showToast(
+          images.length === 1
+            ? `已粘贴上传：${images[0].name}`
+            : `已粘贴上传 ${images.length} 张图片`
+        );
+        return;
+      }
+
+      if (images.length === 1) {
+        assignFilesToInput(firstTarget, images);
+        showToast(`已粘贴上传：${images[0].name}`);
+        return;
+      }
+
+      let uploaded = 0;
+      for (let i = 0; i < images.length; i++) {
+        const before = getImageSlotStats();
+        const target = i === 0 ? firstTarget : before.empty[0];
+        if (!target) break;
+
+        assignFilesToInput(target, [images[i]]);
+        uploaded++;
+
+        if (i < images.length - 1) {
+          const nextSlot = await waitForNextEmptySlot(
+            before.filledCount,
+            before.totalCount
+          );
+          if (!nextSlot) break;
+        }
+      }
+
+      showToast(
+        uploaded === images.length
+          ? `已依次粘贴上传 ${uploaded} 张图片`
+          : `已上传 ${uploaded}/${images.length} 张图片（槽位已满）`
+      );
+    } catch (err) {
+      console.error('[APIMart Paste Upload]', err);
+      showToast('粘贴上传失败，请查看控制台日志', true);
+    }
+  }
+
+  // ==================== 2. 捕获 / 释放（跨模型防清空） ====================
+
+  async function captureCurrentImages() {
+    const captured = [];
+    const seenGroups = new Set();
+    const imageInputs = getAllImageFileInputs();
+
+    for (const fileInput of imageInputs) {
+      const group = fileInput.closest('[role="group"]');
+      if (group) {
+        if (seenGroups.has(group)) continue;
+        seenGroups.add(group);
+      }
+
+      const textInput = group?.querySelector('input[data-slot="input"]');
+      const previewImg = group?.querySelector('img[src]');
+
+      if (fileInput.files && fileInput.files.length > 0) {
+        for (const f of Array.from(fileInput.files)) {
+          try {
+            const buf = await f.arrayBuffer();
+            captured.push({
+              kind: 'file',
+              file: new File([buf], f.name, {
+                type: f.type || 'image/png',
+                lastModified: f.lastModified || Date.now(),
+              }),
+            });
+          } catch (err) {
+            console.warn('[APIMart Snapshot] 读取 fileInput 失败:', err);
+          }
+        }
+        continue;
+      }
+
+      if (
+        previewImg &&
+        (previewImg.src.startsWith('blob:') || previewImg.src.startsWith('data:'))
+      ) {
+        try {
+          const resp = await fetch(previewImg.src);
+          const blob = await resp.blob();
+          const rawName = (textInput?.value || '').trim();
+          const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+          const filename = rawName || `captured-${captured.length + 1}.${ext}`;
+          captured.push({
+            kind: 'file',
+            file: new File([blob], filename, {
+              type: blob.type || 'image/png',
+              lastModified: Date.now(),
+            }),
+          });
+          continue;
+        } catch (err) {
+          console.warn('[APIMart Snapshot] 读取预览图失败:', err);
+        }
+      }
+
+      const rawTextVal = (textInput?.value || '').trim();
+      if (/^https?:\/\//i.test(rawTextVal)) {
+        captured.push({ kind: 'url', url: rawTextVal });
+        continue;
+      }
+
+      if (previewImg && /^https?:\/\//i.test(previewImg.src)) {
+        captured.push({ kind: 'url', url: previewImg.src });
+      }
+    }
+
+    console.log(
+      '[APIMart Helper] 捕获完成:',
+      captured.map((c) => (c.kind === 'file' ? `file:${c.file.name}` : `url:${c.url}`))
+    );
+    return captured;
+  }
+
+  function flashCaptureSuccess() {
+    const bar = document.getElementById(BAR_ID);
+    const btn = bar?.querySelector('[data-role="capture"]');
+    if (!btn) return;
+
+    btn.classList.add('is-flashed');
+    btn.innerHTML = `${ICONS.check}<span>已捕获</span>`;
+    clearTimeout(captureFlashTimer);
+    captureFlashTimer = setTimeout(() => {
+      btn.classList.remove('is-flashed');
+      btn.innerHTML = `${ICONS.capture}<span>捕获</span>`;
+    }, 1200);
+  }
+
+  async function handleCapture() {
+    if (Date.now() < suppressClickUntil) return;
+
+    const promptEl = findPromptTextarea();
+    const sysEl = findSystemPromptTextarea();
+    const prompt = promptEl ? promptEl.value : '';
+    const systemPrompt = sysEl ? sysEl.value : '';
+    const images = await captureCurrentImages();
+
+    if (!prompt.trim() && !systemPrompt.trim() && images.length === 0) {
+      showToast('当前没有可捕获的提示词或图片', true);
+      return;
+    }
+
+    snapshot = { prompt, systemPrompt, images };
+    updateToolbarUI();
+    flashCaptureSuccess();
+
+    const parts = [];
+    if (prompt.trim()) parts.push('提示词');
+    if (systemPrompt.trim()) parts.push('系统提示词');
+    if (images.length > 0) parts.push(`${images.length} 张图片`);
+    showToast(`已捕获：${parts.join(' + ')}`);
+  }
+
+  async function handleRelease() {
+    if (Date.now() < suppressClickUntil) return;
+
+    if (!snapshot) {
+      showToast('尚未捕获内容，请先点击「捕获」', true);
+      return;
+    }
+    if (isRestoring) return;
+    isRestoring = true;
+    updateToolbarUI();
+
+    try {
+      let promptRestored = false;
+      let imagesRestored = 0;
+
+      if (snapshot.prompt) {
+        const promptEl = findPromptTextarea();
+        if (promptEl) {
+          setNativeValue(promptEl, snapshot.prompt);
+          promptRestored = true;
+        }
+      }
+      if (snapshot.systemPrompt) {
+        const sysEl = findSystemPromptTextarea();
+        if (sysEl) {
+          setNativeValue(sysEl, snapshot.systemPrompt);
+        }
+      }
+
+      const totalImages = snapshot.images.length;
+      if (totalImages > 0) {
+        const firstTarget = findTargetImageInput(null, true);
+        if (firstTarget) {
+          const isRowBased = Boolean(firstTarget.closest('[role="group"]'));
+          const allFiles = snapshot.images.every((item) => item.kind === 'file');
+
+          // 仅非行槽位的多文件上传框（如对话模式）才一次性批量写入
+          if (!isRowBased && firstTarget.multiple && allFiles) {
+            assignFilesToInput(
+              firstTarget,
+              snapshot.images.map((item) => item.file)
+            );
+            imagesRestored = totalImages;
+          } else {
+            for (let i = 0; i < totalImages; i++) {
+              const item = snapshot.images[i];
+              const before = getImageSlotStats();
+              const target = i === 0 ? firstTarget : before.empty[0];
+              if (!target) break;
+
+              let activeEl = target;
+              if (item.kind === 'file') {
+                assignFilesToInput(target, [item.file]);
+              } else if (item.kind === 'url') {
+                const group = target.closest('[role="group"]');
+                const textInput = group?.querySelector('input[data-slot="input"]');
+                if (textInput && !textInput.disabled) {
+                  activeEl = textInput;
+                  setNativeValue(textInput, item.url, true);
+                }
+              }
+
+              // 检查 React 是否已响应；若 260ms 内未产生变化，则通过 __reactProps$ 兜底触发 onChange
+              await sleep(260);
+              let mid = getImageSlotStats();
+              if (
+                mid.filledCount <= before.filledCount &&
+                mid.totalCount <= before.totalCount
+              ) {
+                console.log(
+                  `[APIMart Helper] 第 ${i + 1} 张未检测到槽位更新，尝试 React onChange 兜底`
+                );
+                triggerReactOnChangeFallback(activeEl);
+              }
+
+              imagesRestored++;
+
+              // 等待 React 渲染并挂载下一个空闲参考图槽位
+              if (i < totalImages - 1) {
+                const nextSlot = await waitForNextEmptySlot(
+                  before.filledCount,
+                  before.totalCount
+                );
+                if (!nextSlot) {
+                  console.warn(
+                    `[APIMart Helper] 第 ${i + 1} 张后未出现新空槽位`,
+                    getImageSlotStats()
+                  );
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const parts = [];
+      if (promptRestored) parts.push('提示词');
+      if (totalImages > 0) {
+        parts.push(
+          imagesRestored === totalImages
+            ? `${imagesRestored} 张图片`
+            : `${imagesRestored}/${totalImages} 张图片（槽位不足）`
+        );
+      }
+
+      if (parts.length === 0) {
+        showToast('当前页面未找到可填充的输入框或图片槽位', true);
+      } else {
+        showToast(`已释放填充：${parts.join(' + ')}`);
+      }
+    } catch (err) {
+      console.error('[APIMart Snapshot Restore]', err);
+      showToast('释放填充失败，请查看控制台日志', true);
+    } finally {
+      isRestoring = false;
+      updateToolbarUI();
+    }
+  }
+
+  function handleClearSnapshot() {
+    if (Date.now() < suppressClickUntil) return;
+    snapshot = null;
+    updateToolbarUI();
+    showToast('已清空暂存内容');
+  }
+
+  // ==================== 3. 悬浮胶囊工具栏（可拖拽 + 贴边隐藏） ====================
+
+  function clampTop(topPx, barHeight) {
+    const minTop = 12;
+    const maxTop = Math.max(minTop, window.innerHeight - barHeight - 12);
+    return Math.min(Math.max(topPx, minTop), maxTop);
+  }
+
+  function applyBarPosition(bar) {
+    const rect = bar.getBoundingClientRect();
+    const barHeight = rect.height || 44;
+    const barWidth = rect.width || 190;
+
+    const targetTop =
+      barState.top === null
+        ? window.innerHeight - barHeight - 28
+        : clampTop(barState.top, barHeight);
+
+    bar.style.top = `${targetTop}px`;
+    bar.style.bottom = 'auto';
+
+    bar.classList.remove('is-docked-left', 'is-docked-right');
+
+    if (barState.dock === 'right') {
+      bar.style.left = 'auto';
+      bar.style.right = '0px';
+      bar.classList.add('is-docked-right');
+    } else if (barState.dock === 'left') {
+      bar.style.right = 'auto';
+      bar.style.left = '0px';
+      bar.classList.add('is-docked-left');
+    } else {
+      const maxLeft = Math.max(8, window.innerWidth - barWidth - 8);
+      const clampedLeft = Math.min(Math.max(barState.left ?? maxLeft, 8), maxLeft);
+      bar.style.right = 'auto';
+      bar.style.left = `${clampedLeft}px`;
+    }
+  }
+
+  function bindDragEvents(bar) {
+    let dragging = false;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+    let hasMoved = false;
+
+    bar.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      hasMoved = false;
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+
+      const rect = bar.getBoundingClientRect();
+      origLeft = rect.left;
+      origTop = rect.top;
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!dragging || e.pointerId !== pointerId) return;
+
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      if (!hasMoved && Math.hypot(dx, dy) < 5) return;
+
+      if (!hasMoved) {
+        hasMoved = true;
+        bar.classList.remove('is-docked-left', 'is-docked-right');
+        bar.classList.add('is-dragging');
+        bar.style.right = 'auto';
+        bar.style.bottom = 'auto';
+        bar.style.transform = 'none';
+      }
+
+      const rect = bar.getBoundingClientRect();
+      const maxLeft = Math.max(0, window.innerWidth - rect.width);
+      const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+
+      const nextLeft = Math.min(Math.max(origLeft + dx, 0), maxLeft);
+      const nextTop = Math.min(Math.max(origTop + dy, 8), maxTop);
+
+      bar.style.left = `${nextLeft}px`;
+      bar.style.top = `${nextTop}px`;
+    });
+
+    const finishDrag = (e) => {
+      if (!dragging || (e && e.pointerId !== pointerId)) return;
+      dragging = false;
+      pointerId = null;
+
+      if (!hasMoved) return;
+
+      suppressClickUntil = Date.now() + 180;
+      bar.classList.remove('is-dragging');
+      bar.style.transform = '';
+
+      const rect = bar.getBoundingClientRect();
+      const distLeft = rect.left;
+      const distRight = window.innerWidth - rect.right;
+
+      barState.top = clampTop(rect.top, rect.height);
+
+      if (distLeft <= EDGE_SNAP_THRESHOLD) {
+        barState.dock = 'left';
+        barState.left = 0;
+      } else if (distRight <= EDGE_SNAP_THRESHOLD) {
+        barState.dock = 'right';
+        barState.left = null;
+      } else {
+        barState.dock = 'none';
+        barState.left = rect.left;
+      }
+
+      saveBarState();
+      applyBarPosition(bar);
+    };
+
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    window.addEventListener('resize', () => {
+      if (bar.style.display !== 'none') {
+        applyBarPosition(bar);
+      }
+    });
+  }
+
+  function ensureToolbar() {
+    injectStyles();
+    let bar = document.getElementById(BAR_ID);
+    if (!bar) {
+      loadBarState();
+
+      bar = document.createElement('div');
+      bar.id = BAR_ID;
+
+      // 贴右边隐藏时左侧露出的指示条
+      const leftEdgeIndicator = document.createElement('span');
+      leftEdgeIndicator.className = 'amh-edge-indicator amh-edge-indicator-left';
+
+      const grip = document.createElement('span');
+      grip.className = 'amh-grip';
+      grip.title = '按住拖动（拖到屏幕左右边缘可自动贴边隐藏）';
+      grip.innerHTML = ICONS.grip;
+
+      const captureBtn = document.createElement('button');
+      captureBtn.type = 'button';
+      captureBtn.className = 'amh-btn amh-btn-capture';
+      captureBtn.dataset.role = 'capture';
+      captureBtn.title = '捕获当前提示词与已上传的所有参考图片';
+      captureBtn.innerHTML = `${ICONS.capture}<span>捕获</span>`;
+      captureBtn.addEventListener('click', handleCapture);
+
+      const divider = document.createElement('span');
+      divider.className = 'amh-divider';
+
+      const releaseBtn = document.createElement('button');
+      releaseBtn.type = 'button';
+      releaseBtn.className = 'amh-btn amh-btn-release';
+      releaseBtn.dataset.role = 'release';
+      releaseBtn.title = '将已捕获的提示词与图片填充到当前模型（可多次释放）';
+      releaseBtn.addEventListener('click', handleRelease);
+
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'amh-btn amh-btn-clear';
+      clearBtn.dataset.role = 'clear';
+      clearBtn.title = '清空暂存';
+      clearBtn.innerHTML = ICONS.close;
+      clearBtn.addEventListener('click', handleClearSnapshot);
+
+      // 贴左边隐藏时右侧露出的指示条
+      const rightEdgeIndicator = document.createElement('span');
+      rightEdgeIndicator.className = 'amh-edge-indicator amh-edge-indicator-right';
+
+      bar.appendChild(leftEdgeIndicator);
+      bar.appendChild(grip);
+      bar.appendChild(captureBtn);
+      bar.appendChild(divider);
+      bar.appendChild(releaseBtn);
+      bar.appendChild(clearBtn);
+      bar.appendChild(rightEdgeIndicator);
+      document.body.appendChild(bar);
+
+      bindDragEvents(bar);
+      requestAnimationFrame(() => applyBarPosition(bar));
+    }
+
+    bar.style.display = isPlaygroundPage() ? 'flex' : 'none';
+    if (bar.style.display !== 'none') {
+      applyBarPosition(bar);
+    }
+    updateToolbarUI();
+  }
+
+  function updateToolbarUI() {
+    const bar = document.getElementById(BAR_ID);
+    if (!bar) return;
+
+    const releaseBtn = bar.querySelector('[data-role="release"]');
+    const clearBtn = bar.querySelector('[data-role="clear"]');
+    if (!releaseBtn || !clearBtn) return;
+
+    bar.classList.toggle('has-snapshot', Boolean(snapshot));
+    bar.classList.toggle('is-expanded', isRestoring);
+
+    if (!snapshot) {
+      releaseBtn.disabled = true;
+      releaseBtn.classList.remove('is-ready');
+      releaseBtn.innerHTML = `${ICONS.release}<span>释放</span>`;
+      clearBtn.style.display = 'none';
+      return;
+    }
+
+    const summary = [];
+    if (snapshot.prompt.trim()) summary.push('文');
+    if (snapshot.images.length > 0) summary.push(`${snapshot.images.length}图`);
+
+    releaseBtn.disabled = isRestoring;
+    releaseBtn.classList.add('is-ready');
+    releaseBtn.innerHTML = isRestoring
+      ? `${ICONS.spinner}<span>填充中</span>`
+      : `${ICONS.release}<span>释放</span><span class="amh-badge">${summary.join(' · ')}</span>`;
+    clearBtn.style.display = 'inline-flex';
+  }
+
+  function watchRouteChange() {
+    const wrapHistory = (method) => {
+      const orig = history[method];
+      history[method] = function (...args) {
+        const ret = orig.apply(this, args);
+        setTimeout(ensureToolbar, 50);
+        return ret;
+      };
+    };
+    wrapHistory('pushState');
+    wrapHistory('replaceState');
+    window.addEventListener('popstate', () => setTimeout(ensureToolbar, 50));
+  }
+
+  window.addEventListener(
+    'mousemove',
+    (e) => {
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+    },
+    { passive: true }
+  );
+  document.addEventListener('mouseleave', () => {
+    lastMouseX = null;
+    lastMouseY = null;
+  });
+  window.addEventListener('paste', handlePaste, true);
+  watchRouteChange();
+  ensureToolbar();
+})();
