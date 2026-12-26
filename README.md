@@ -1,9 +1,9 @@
 # APIMart Playground 增强助手
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](./apimart-playground-paste-image.user.js)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](./apimart-playground-paste-image.user.js)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-为 [APIMart Playground](https://apimart.ai/playground)（图像 / 视频 / 对话）提供效率增强的油猴（Tampermonkey / Violentmonkey）脚本：支持 **快捷键粘贴上传图片**、**悬停精准替换槽位图片** 以及 **跨模型一键捕获/释放提示词与参考图**。
+为 [APIMart Playground](https://apimart.ai/playground)（图像 / 视频 / 对话）提供效率增强的油猴（Tampermonkey / Violentmonkey）脚本：支持 **快捷键粘贴上传图片**、**悬停精准替换槽位图片**、**跨模型一键捕获/释放提示词与参考图** 以及 **生成点数自动换算人民币显示**。
 
 ---
 
@@ -24,6 +24,10 @@
 - **自动适配浅色 / 深色主题**，采用圆角毛玻璃胶囊设计与 Lucide 风格线性图标。
 - **自由拖拽**：按住胶囊栏任意位置可拖动到页面任意位置，并自动记住位置。
 - **贴边自动隐藏**：拖到屏幕左/右边缘即可吸附贴边半隐藏，仅露出一小截边缘指示条（已捕获内容时亮蓝灯提示），鼠标移上去即平滑滑出。
+
+### 4. 生成点数自动换算人民币
+- 自动将 Playground 页面中的生成点数（如运行按钮 `≈ 0.12 Credits`、模型列表及选择器副标题中的 `Credits`）实时换算为人民币显示（如 `≈ ¥0.08`）。
+- 默认按支付宝充值汇率（`100 Credits ≈ ¥66.89`，即 `1 Credit ≈ ¥0.6689`）换算，并在访问「充值&账单」页面时自动同步最新汇率；鼠标悬停在金额上可查看原始点数。
 
 ---
 

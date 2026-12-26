@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         APIMart Playground 快捷键粘贴上传图片 & 跨模型暂存恢复
 // @namespace    https://apimart.ai/
-// @version      1.4.0
-// @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴剪贴板图片上传，支持跨模型捕获/释放提示词与多张参考图，并支持悬浮按钮拖拽与贴边自动隐藏
+// @version      1.5.0
+// @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴上传/悬停替换图片、跨模型捕获/释放提示词与参考图、悬浮按钮拖拽贴边隐藏，以及生成点数自动换算人民币显示
 // @author       SF-NX
 // @homepageURL  https://github.com/SF-NX/apimart-playground-helper
 // @supportURL   https://github.com/SF-NX/apimart-playground-helper/issues
@@ -20,7 +20,11 @@
   const TOAST_ID = 'apimart-paste-upload-toast';
   const BAR_ID = 'apimart-snapshot-toolbar';
   const POS_STORAGE_KEY = 'apimart_helper_toolbar_pos_v1';
+  const RATE_STORAGE_KEY = 'apimart_helper_rmb_per_credit_v1';
+  const DEFAULT_RMB_PER_CREDIT = 0.6689; // 支付宝 100 Credits ≈ ¥66.89
   const EDGE_SNAP_THRESHOLD = 48;
+
+  let rmbPerCredit = DEFAULT_RMB_PER_CREDIT;
 
   /**
    * 跨模型暂存快照（存于内存，切换模型不会丢失）
@@ -1229,20 +1233,229 @@
     clearBtn.style.display = 'inline-flex';
   }
 
+  function loadRmbRate() {
+    try {
+      const raw = localStorage.getItem(RATE_STORAGE_KEY);
+      const val = parseFloat(raw);
+      if (Number.isFinite(val) && val > 0.05 && val < 20) {
+        rmbPerCredit = val;
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function saveRmbRate(rate) {
+    if (!Number.isFinite(rate) || rate <= 0.05 || rate >= 20) return;
+    rmbPerCredit = rate;
+    try {
+      localStorage.setItem(RATE_STORAGE_KEY, String(rate));
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function formatRmbFromCredits(credits) {
+    const rmb = credits * rmbPerCredit;
+    if (!Number.isFinite(rmb) || rmb <= 0) return '¥0.00';
+    if (rmb < 0.01) {
+      return `¥${rmb.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+    }
+    return `¥${rmb.toFixed(2)}`;
+  }
+
+  // 在充值页被动读取支付宝实时汇率（如 $10.00 ≈ ¥66.89 到账 100 Credits），自动校准换算率
+  function calibrateRateFromBillingPage() {
+    if (isPlaygroundPage()) return;
+    const text = document.body?.innerText || '';
+    if (!text.includes('支付宝') || !text.includes('Credits')) return;
+
+    const match = text.match(
+      /支付宝[\s\S]{0,120}?≈\s*¥\s*(\d+(?:\.\d+)?)[\s\S]{0,80}?到账\s*(\d+(?:\.\d+)?)\s*Credits/i
+    );
+    if (match) {
+      const rmb = parseFloat(match[1]);
+      const credits = parseFloat(match[2]);
+      if (rmb > 0 && credits > 0) {
+        saveRmbRate(rmb / credits);
+      }
+    }
+  }
+
+  // ==================== 4. 生成点数自动换算人民币 ====================
+
+  const CREDIT_INLINE_RE = /(\d+(?:\.\d+)?)\s*Credits?\b/gi;
+  const CREDIT_LEAD_RE = /^(\s*)Credits?\b/i;
+  const TRAILING_NUM_RE = /(\d+(?:\.\d+)?)(\s*)$/;
+  const PURE_NUM_RE = /^(\s*)(\d+(?:\.\d+)?)(\s*)$/;
+
+  let creditsObserver = null;
+  let creditsScanScheduled = false;
+
+  function shouldSkipCreditsNode(node) {
+    const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    if (!el) return true;
+    if (el.closest(`#${BAR_ID}, #${TOAST_ID}`)) return true;
+    const tag = el.tagName;
+    if (
+      tag === 'SCRIPT' ||
+      tag === 'STYLE' ||
+      tag === 'NOSCRIPT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'INPUT'
+    ) {
+      return true;
+    }
+    if (el.isContentEditable) return true;
+    return false;
+  }
+
+  function convertCreditTextNode(textNode) {
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return;
+    if (shouldSkipCreditsNode(textNode)) return;
+
+    const val = textNode.nodeValue;
+    if (!val || !/credit/i.test(val)) return;
+
+    // 情况 1：数字与 Credits 在同一个 Text 节点（如 "0.12 Credits" / "≈ 0.12 Credits"）
+    CREDIT_INLINE_RE.lastIndex = 0;
+    if (CREDIT_INLINE_RE.test(val)) {
+      const origText = val;
+      CREDIT_INLINE_RE.lastIndex = 0;
+      const nextVal = val.replace(CREDIT_INLINE_RE, (_, numStr) => {
+        const num = parseFloat(numStr);
+        return Number.isFinite(num) ? formatRmbFromCredits(num) : _;
+      });
+      if (nextVal !== val) {
+        textNode.nodeValue = nextVal;
+        const parent = textNode.parentElement;
+        if (parent && !parent.title) {
+          parent.title = `原点数：${origText.trim()}（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
+        }
+      }
+      return;
+    }
+
+    // 情况 2：React 将数值与 " Credits" 拆成了相邻节点（如 [Text("0.12"), Text(" Credits")]）
+    if (CREDIT_LEAD_RE.test(val)) {
+      const prev = textNode.previousSibling;
+      if (!prev) return;
+
+      if (prev.nodeType === Node.TEXT_NODE && prev.nodeValue) {
+        const m = prev.nodeValue.match(TRAILING_NUM_RE);
+        if (m) {
+          const num = parseFloat(m[1]);
+          if (Number.isFinite(num)) {
+            const origNum = m[1];
+            prev.nodeValue = prev.nodeValue.replace(
+              TRAILING_NUM_RE,
+              `${formatRmbFromCredits(num)}$2`
+            );
+            textNode.nodeValue = val.replace(CREDIT_LEAD_RE, '');
+            const parent = textNode.parentElement;
+            if (parent && !parent.title) {
+              parent.title = `原点数：${origNum} Credits（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
+            }
+          }
+        }
+      } else if (
+        prev.nodeType === Node.ELEMENT_NODE &&
+        prev.childNodes.length === 1 &&
+        prev.firstChild?.nodeType === Node.TEXT_NODE
+      ) {
+        const prevText = prev.firstChild.nodeValue || '';
+        const m = prevText.match(PURE_NUM_RE);
+        if (m) {
+          const num = parseFloat(m[2]);
+          if (Number.isFinite(num)) {
+            prev.firstChild.nodeValue = `${m[1]}${formatRmbFromCredits(num)}${m[3]}`;
+            textNode.nodeValue = val.replace(CREDIT_LEAD_RE, '');
+            const parent = textNode.parentElement;
+            if (parent && !parent.title) {
+              parent.title = `原点数：${m[2]} Credits（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function scanAndConvertCredits(root = document.body) {
+    if (!root) return;
+    if (!isPlaygroundPage()) {
+      calibrateRateFromBillingPage();
+      return;
+    }
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      convertCreditTextNode(node);
+      node = walker.nextNode();
+    }
+  }
+
+  function scheduleCreditsScan() {
+    if (creditsScanScheduled) return;
+    creditsScanScheduled = true;
+    requestAnimationFrame(() => {
+      creditsScanScheduled = false;
+      scanAndConvertCredits(document.body);
+    });
+  }
+
+  function startCreditsObserver() {
+    if (creditsObserver || !document.body) return;
+    creditsObserver = new MutationObserver((mutations) => {
+      if (!isPlaygroundPage()) {
+        scheduleCreditsScan();
+        return;
+      }
+      for (const m of mutations) {
+        if (m.type === 'characterData') {
+          convertCreditTextNode(m.target);
+        } else if (m.type === 'childList') {
+          for (const added of m.addedNodes) {
+            if (added.nodeType === Node.TEXT_NODE) {
+              convertCreditTextNode(added);
+            } else if (added.nodeType === Node.ELEMENT_NODE) {
+              scanAndConvertCredits(added);
+            }
+          }
+        }
+      }
+    });
+    creditsObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    scanAndConvertCredits(document.body);
+  }
+
   function watchRouteChange() {
     const wrapHistory = (method) => {
       const orig = history[method];
       history[method] = function (...args) {
         const ret = orig.apply(this, args);
-        setTimeout(ensureToolbar, 50);
+        setTimeout(() => {
+          ensureToolbar();
+          scheduleCreditsScan();
+        }, 60);
         return ret;
       };
     };
     wrapHistory('pushState');
     wrapHistory('replaceState');
-    window.addEventListener('popstate', () => setTimeout(ensureToolbar, 50));
+    window.addEventListener('popstate', () =>
+      setTimeout(() => {
+        ensureToolbar();
+        scheduleCreditsScan();
+      }, 60)
+    );
   }
 
+  loadRmbRate();
   window.addEventListener(
     'mousemove',
     (e) => {
@@ -1258,4 +1471,5 @@
   window.addEventListener('paste', handlePaste, true);
   watchRouteChange();
   ensureToolbar();
+  startCreditsObserver();
 })();
