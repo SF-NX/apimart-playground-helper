@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         APIMart Playground 快捷键粘贴上传图片 & 跨模型暂存恢复
 // @namespace    https://apimart.ai/
-// @version      1.5.0
+// @version      1.5.1
 // @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴上传/悬停替换图片、跨模型捕获/释放提示词与参考图、悬浮按钮拖拽贴边隐藏，以及生成点数自动换算人民币显示
 // @author       SF-NX
 // @homepageURL  https://github.com/SF-NX/apimart-playground-helper
@@ -1310,12 +1310,47 @@
     return false;
   }
 
+  function setCreditTooltip(parent, origText) {
+    if (!parent) return;
+    if (!parent.title || parent.dataset.amhCreditTitle === '1') {
+      parent.title = `原点数：${origText}（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
+      parent.dataset.amhCreditTitle = '1';
+    }
+  }
+
+  function convertTrackedValueNode(textNode) {
+    const val = textNode.nodeValue;
+    if (!val || val.includes('¥')) return false;
+    const m = val.match(TRAILING_NUM_RE);
+    if (!m) return false;
+    const num = parseFloat(m[1]);
+    if (!Number.isFinite(num)) return false;
+
+    textNode.nodeValue = val.replace(
+      TRAILING_NUM_RE,
+      `${formatRmbFromCredits(num)}$2`
+    );
+    setCreditTooltip(textNode.parentElement, `${m[1]} Credits`);
+    return true;
+  }
+
   function convertCreditTextNode(textNode) {
     if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return;
     if (shouldSkipCreditsNode(textNode)) return;
 
     const val = textNode.nodeValue;
-    if (!val || !/credit/i.test(val)) return;
+    if (!val) return;
+
+    // 情况 0：已标记的动态点数节点（React 切换分辨率/参数时仅更新数值节点，不再重写静态 "Credits" 节点）
+    if (
+      textNode._amhIsCreditValue ||
+      textNode.nextSibling?._amhWasCreditsLabel ||
+      textNode.parentElement?.nextSibling?._amhWasCreditsLabel
+    ) {
+      if (convertTrackedValueNode(textNode)) return;
+    }
+
+    if (!/credit/i.test(val)) return;
 
     // 情况 1：数字与 Credits 在同一个 Text 节点（如 "0.12 Credits" / "≈ 0.12 Credits"）
     CREDIT_INLINE_RE.lastIndex = 0;
@@ -1328,10 +1363,7 @@
       });
       if (nextVal !== val) {
         textNode.nodeValue = nextVal;
-        const parent = textNode.parentElement;
-        if (parent && !parent.title) {
-          parent.title = `原点数：${origText.trim()}（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
-        }
+        setCreditTooltip(textNode.parentElement, origText.trim());
       }
       return;
     }
@@ -1347,15 +1379,14 @@
           const num = parseFloat(m[1]);
           if (Number.isFinite(num)) {
             const origNum = m[1];
+            prev._amhIsCreditValue = true;
+            textNode._amhWasCreditsLabel = true;
             prev.nodeValue = prev.nodeValue.replace(
               TRAILING_NUM_RE,
               `${formatRmbFromCredits(num)}$2`
             );
             textNode.nodeValue = val.replace(CREDIT_LEAD_RE, '');
-            const parent = textNode.parentElement;
-            if (parent && !parent.title) {
-              parent.title = `原点数：${origNum} Credits（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
-            }
+            setCreditTooltip(textNode.parentElement, `${origNum} Credits`);
           }
         }
       } else if (
@@ -1368,12 +1399,11 @@
         if (m) {
           const num = parseFloat(m[2]);
           if (Number.isFinite(num)) {
+            prev.firstChild._amhIsCreditValue = true;
+            textNode._amhWasCreditsLabel = true;
             prev.firstChild.nodeValue = `${m[1]}${formatRmbFromCredits(num)}${m[3]}`;
             textNode.nodeValue = val.replace(CREDIT_LEAD_RE, '');
-            const parent = textNode.parentElement;
-            if (parent && !parent.title) {
-              parent.title = `原点数：${m[2]} Credits（1 Credit ≈ ¥${rmbPerCredit.toFixed(4)}）`;
-            }
+            setCreditTooltip(textNode.parentElement, `${m[2]} Credits`);
           }
         }
       }
