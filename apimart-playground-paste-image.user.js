@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         APIMart Playground 快捷键粘贴上传图片 & 跨模型暂存恢复
 // @namespace    https://apimart.ai/
-// @version      1.5.1
-// @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴上传/悬停替换图片、跨模型捕获/释放提示词与参考图、悬浮按钮拖拽贴边隐藏，以及生成点数自动换算人民币显示
+// @version      1.6.0
+// @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴上传/悬停替换图片、跨模型捕获/释放提示词与参考图、悬浮按钮拖拽贴边隐藏、生成点数自动换算人民币，以及生成完成桌面通知
 // @author       SF-NX
 // @homepageURL  https://github.com/SF-NX/apimart-playground-helper
 // @supportURL   https://github.com/SF-NX/apimart-playground-helper/issues
@@ -21,10 +21,14 @@
   const BAR_ID = 'apimart-snapshot-toolbar';
   const POS_STORAGE_KEY = 'apimart_helper_toolbar_pos_v1';
   const RATE_STORAGE_KEY = 'apimart_helper_rmb_per_credit_v1';
+  const NOTIFY_STORAGE_KEY = 'apimart_helper_notify_enabled_v1';
   const DEFAULT_RMB_PER_CREDIT = 0.6689; // 支付宝 100 Credits ≈ ¥66.89
   const EDGE_SNAP_THRESHOLD = 48;
 
   let rmbPerCredit = DEFAULT_RMB_PER_CREDIT;
+  let notifyEnabled = true;
+  let activeGenWatchId = 0;
+  let activeGenTimer = null;
 
   /**
    * 跨模型暂存快照（存于内存，切换模型不会丢失）
@@ -59,6 +63,10 @@
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
     spinner:
       '<svg class="amh-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
+    bellOn:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    bellOff:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
   };
 
   function isPlaygroundPage() {
@@ -327,6 +335,17 @@
       #${BAR_ID} .amh-btn-clear:hover {
         color: #ef4444;
         background: rgba(239, 68, 68, 0.10) !important;
+      }
+
+      #${BAR_ID} .amh-btn-notify {
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        color: var(--amh-muted);
+      }
+
+      #${BAR_ID} .amh-btn-notify.is-on {
+        color: #10b981;
       }
 
       /* 底部居中毛玻璃 Toast，不与任何位置的悬浮栏冲突 */
@@ -1178,6 +1197,15 @@
       clearBtn.innerHTML = ICONS.close;
       clearBtn.addEventListener('click', handleClearSnapshot);
 
+      const divider2 = document.createElement('span');
+      divider2.className = 'amh-divider';
+
+      const notifyBtn = document.createElement('button');
+      notifyBtn.type = 'button';
+      notifyBtn.className = 'amh-btn amh-btn-notify';
+      notifyBtn.dataset.role = 'notify';
+      notifyBtn.addEventListener('click', handleToggleNotify);
+
       // 贴左边隐藏时右侧露出的指示条
       const rightEdgeIndicator = document.createElement('span');
       rightEdgeIndicator.className = 'amh-edge-indicator amh-edge-indicator-right';
@@ -1188,6 +1216,8 @@
       bar.appendChild(divider);
       bar.appendChild(releaseBtn);
       bar.appendChild(clearBtn);
+      bar.appendChild(divider2);
+      bar.appendChild(notifyBtn);
       bar.appendChild(rightEdgeIndicator);
       document.body.appendChild(bar);
 
@@ -1208,7 +1238,24 @@
 
     const releaseBtn = bar.querySelector('[data-role="release"]');
     const clearBtn = bar.querySelector('[data-role="clear"]');
+    const notifyBtn = bar.querySelector('[data-role="notify"]');
     if (!releaseBtn || !clearBtn) return;
+
+    if (notifyBtn) {
+      const granted =
+        'Notification' in window && Notification.permission === 'granted';
+      const denied =
+        'Notification' in window && Notification.permission === 'denied';
+      notifyBtn.classList.toggle('is-on', notifyEnabled && !denied);
+      notifyBtn.innerHTML = notifyEnabled && !denied ? ICONS.bellOn : ICONS.bellOff;
+      notifyBtn.title = denied
+        ? '浏览器已拒绝通知权限，请在地址栏左侧允许通知'
+        : notifyEnabled
+          ? granted
+            ? '生成完成桌面通知：已开启（点击关闭）'
+            : '生成完成桌面通知：已开启（首次运行或点击将请求通知权限）'
+          : '生成完成桌面通知：已关闭（点击开启）';
+    }
 
     bar.classList.toggle('has-snapshot', Boolean(snapshot));
     bar.classList.toggle('is-expanded', isRestoring);
@@ -1463,6 +1510,247 @@
     scanAndConvertCredits(document.body);
   }
 
+  // ==================== 5. 图片生成完成桌面通知 ====================
+
+  function loadNotifySetting() {
+    try {
+      const raw = localStorage.getItem(NOTIFY_STORAGE_KEY);
+      if (raw !== null) {
+        notifyEnabled = raw === '1';
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function saveNotifySetting() {
+    try {
+      localStorage.setItem(NOTIFY_STORAGE_KEY, notifyEnabled ? '1' : '0');
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  async function ensureNotificationPermission(silent = false) {
+    if (!('Notification' in window)) {
+      if (!silent) showToast('当前浏览器不支持桌面通知', true);
+      return false;
+    }
+    if (Notification.permission === 'granted') return true;
+    if (Notification.permission === 'denied') {
+      if (!silent) showToast('通知权限已被拒绝，请在浏览器地址栏左侧开启', true);
+      return false;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      updateToolbarUI();
+      if (perm === 'granted') return true;
+      if (!silent) showToast('未授予桌面通知权限', true);
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function handleToggleNotify() {
+    if (Date.now() < suppressClickUntil) return;
+
+    notifyEnabled = !notifyEnabled;
+    saveNotifySetting();
+    updateToolbarUI();
+
+    if (notifyEnabled) {
+      const ok = await ensureNotificationPermission(false);
+      if (ok) {
+        showToast('已开启生成完成桌面通知');
+      }
+    } else {
+      stopGenerationWatch();
+      showToast('已关闭生成完成桌面通知');
+    }
+  }
+
+  function isRunButton(target) {
+    const btn = target?.closest?.('button');
+    if (!btn || btn.closest(`#${BAR_ID}, #${TOAST_ID}`)) return false;
+    const text = (btn.textContent || '').trim();
+    return /^(运行|生成|开始生成|run|generate)/i.test(text);
+  }
+
+  function getCurrentModelName() {
+    const aside = document.querySelector('aside');
+    const firstBtn = aside?.querySelector('button');
+    if (firstBtn) {
+      const firstLine = (firstBtn.innerText || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .find(Boolean);
+      if (firstLine && firstLine.length <= 48) return firstLine;
+    }
+    return 'APIMart Playground';
+  }
+
+  function getResultAreaMediaUrls() {
+    const urls = new Set();
+    const mainMedia = document.querySelectorAll(
+      'main img[src], main video[src], main video source[src], main audio[src]'
+    );
+    const candidates =
+      mainMedia.length > 0
+        ? Array.from(mainMedia)
+        : Array.from(
+            document.querySelectorAll('img[src], video[src], audio[src]')
+          ).filter(
+            (el) =>
+              !el.closest(`aside, nav, #${BAR_ID}, #${TOAST_ID}, [role="group"]`)
+          );
+
+    for (const el of candidates) {
+      const src = el.getAttribute('src') || el.src || '';
+      if (!src) continue;
+      if (
+        el.tagName === 'IMG' &&
+        el.complete &&
+        el.naturalWidth > 0 &&
+        el.naturalWidth < 64 &&
+        el.naturalHeight < 64
+      ) {
+        continue;
+      }
+      urls.add(src);
+    }
+    return urls;
+  }
+
+  function isGenerationLoading(runBtn) {
+    if (runBtn && document.contains(runBtn)) {
+      const text = (runBtn.textContent || '').trim();
+      if (
+        runBtn.disabled ||
+        /(生成中|运行中|排队中|处理中|提交中|generating|running|queued|loading)/i.test(
+          text
+        ) ||
+        Boolean(runBtn.querySelector('.animate-spin'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function sendDesktopNotification(title, body, iconUrl) {
+    if (!notifyEnabled) return;
+    if (!('Notification' in window) || Notification.permission !== 'granted') {
+      return;
+    }
+    try {
+      const opts = {
+        body,
+        tag: 'apimart-playground-gen-done',
+        renotify: true,
+      };
+      if (iconUrl && /^(https?:|blob:|data:image\/)/i.test(iconUrl)) {
+        opts.icon = iconUrl;
+      }
+      const n = new Notification(title, opts);
+      n.onclick = () => {
+        window.focus();
+        n.close();
+      };
+    } catch (err) {
+      console.warn('[APIMart Helper] 发送桌面通知失败:', err);
+    }
+  }
+
+  function stopGenerationWatch() {
+    activeGenWatchId++;
+    if (activeGenTimer) {
+      clearInterval(activeGenTimer);
+      activeGenTimer = null;
+    }
+  }
+
+  function startGenerationWatch(runBtn) {
+    if (!notifyEnabled) return;
+    // 在点击“运行”的用户手势内顺便申请通知权限
+    ensureNotificationPermission(true);
+
+    stopGenerationWatch();
+    const watchId = activeGenWatchId;
+    const startedAt = Date.now();
+    const baselineUrls = getResultAreaMediaUrls();
+    const modelName = getCurrentModelName();
+    let sawLoading = false;
+    let idleTicksAfterLoading = 0;
+
+    const finishWithNotify = (newUrl, isMediaSuccess) => {
+      if (watchId !== activeGenWatchId) return;
+      stopGenerationWatch();
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const title = isMediaSuccess
+        ? `图片生成完成 · ${modelName}`
+        : `生成任务结束 · ${modelName}`;
+      const body = isMediaSuccess
+        ? `耗时 ${elapsedSec} 秒，点击返回页面查看结果`
+        : `耗时 ${elapsedSec} 秒，请返回页面查看结果`;
+
+      sendDesktopNotification(title, body, newUrl || '');
+      if (!document.hidden && isMediaSuccess) {
+        showToast(`生成完成（耗时 ${elapsedSec}s）`);
+      }
+    };
+
+    activeGenTimer = setInterval(() => {
+      if (watchId !== activeGenWatchId) {
+        clearInterval(activeGenTimer);
+        return;
+      }
+      // 超时 10 分钟或离开 Playground 自动停止监听
+      if (!isPlaygroundPage() || Date.now() - startedAt > 10 * 60 * 1000) {
+        stopGenerationWatch();
+        return;
+      }
+
+      const loading = isGenerationLoading(runBtn);
+      if (loading) {
+        sawLoading = true;
+        idleTicksAfterLoading = 0;
+      }
+
+      const currentUrls = getResultAreaMediaUrls();
+      let newlyGeneratedUrl = null;
+      for (const u of currentUrls) {
+        if (!baselineUrls.has(u)) {
+          newlyGeneratedUrl = u;
+          break;
+        }
+      }
+
+      if (newlyGeneratedUrl && (!loading || Date.now() - startedAt >= 1500)) {
+        finishWithNotify(newlyGeneratedUrl, true);
+        return;
+      }
+
+      // 若按钮从加载态恢复空闲，额外等待 1 次轮询确认图片挂载后再通知
+      if (sawLoading && !loading) {
+        idleTicksAfterLoading++;
+        if (idleTicksAfterLoading >= 2) {
+          finishWithNotify(null, false);
+        }
+      }
+    }, 600);
+  }
+
+  function handleDocumentClick(event) {
+    if (!isPlaygroundPage() || !notifyEnabled) return;
+    if (isRunButton(event.target)) {
+      const runBtn = event.target.closest('button');
+      if (runBtn && !runBtn.disabled) {
+        startGenerationWatch(runBtn);
+      }
+    }
+  }
+
   function watchRouteChange() {
     const wrapHistory = (method) => {
       const orig = history[method];
@@ -1486,6 +1774,7 @@
   }
 
   loadRmbRate();
+  loadNotifySetting();
   window.addEventListener(
     'mousemove',
     (e) => {
@@ -1498,6 +1787,7 @@
     lastMouseX = null;
     lastMouseY = null;
   });
+  document.addEventListener('click', handleDocumentClick, true);
   window.addEventListener('paste', handlePaste, true);
   watchRouteChange();
   ensureToolbar();
