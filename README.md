@@ -1,6 +1,6 @@
 # APIMart Playground 增强助手
 
-[![Version](https://img.shields.io/badge/version-1.6.0-blue.svg)](./apimart-playground-paste-image.user.js)
+[![Version](https://img.shields.io/badge/version-1.6.1-blue.svg)](./apimart-playground-paste-image.user.js)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
 为 [APIMart Playground](https://apimart.ai/playground)（图像 / 视频 / 对话）提供效率增强的油猴（Tampermonkey / Violentmonkey）脚本：支持 **快捷键粘贴上传图片**、**悬停精准替换槽位图片**、**跨模型一键捕获/释放提示词与参考图** 以及 **生成点数自动换算人民币显示**。
@@ -29,8 +29,10 @@
 - 自动将 Playground 页面中的生成点数（如运行按钮 `≈ 0.12 Credits`、模型列表及选择器副标题中的 `Credits`）实时换算为人民币显示（如 `≈ ¥0.08`）。
 - 默认按支付宝充值汇率（`100 Credits ≈ ¥66.89`，即 `1 Credit ≈ ¥0.6689`）换算，并在访问「充值&账单」页面时自动同步最新汇率；切换分辨率/参数引起价格变化时实时更新，鼠标悬停可查看原始点数。
 
-### 5. 图片生成完成桌面通知
-- 点击「运行」开始生成后自动监测结果区与按钮状态，图片生成完成时自动弹出系统级桌面通知（附模型名、耗时与生成图缩略图），点击通知可直接切回 Playground 标签页。
+### 5. 图片生成完成 / 失败桌面通知
+- 点击「运行」开始生成后自动监测结果区、错误提示与按钮状态：
+  - **生成完成**：弹出系统级桌面通知（附模型名、耗时与生成图缩略图），点击通知可直接切回 Playground 标签页。
+  - **生成失败**：检测到页面报错弹窗、结果区失败提示（如余额不足、审核未通过、请求超时等）或任务结束未返回图片时，同样弹出桌面失败通知并附带具体报错摘要。
 - 悬浮胶囊栏内置铃铛开关按钮（默认开启），可一键开启/关闭桌面通知。
 
 ---

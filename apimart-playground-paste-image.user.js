@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         APIMart Playground 快捷键粘贴上传图片 & 跨模型暂存恢复
 // @namespace    https://apimart.ai/
-// @version      1.6.0
+// @version      1.6.1
 // @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴上传/悬停替换图片、跨模型捕获/释放提示词与参考图、悬浮按钮拖拽贴边隐藏、生成点数自动换算人民币，以及生成完成桌面通知
 // @author       SF-NX
 // @homepageURL  https://github.com/SF-NX/apimart-playground-helper
@@ -1670,6 +1670,56 @@
     }
   }
 
+  const ERROR_TEXT_RE =
+    /(生成失败|任务失败|请求失败|调用失败|执行失败|余额不足|积分不足|点数不足|权限不足|参数错误|网络错误|请求超时|超时|敏感|违规|审核未通过|超出限制|频率限制|失败|错误|failed|error|insufficient|rate limit|timeout|rejected|nsfw|safety)/i;
+
+  function collectErrorMessages() {
+    const msgs = [];
+    const seen = new Set();
+    const selectors = [
+      '[role="alert"]',
+      '[data-sonner-toast]',
+      '[data-slot="alert"]',
+      '[data-type="error"]',
+      'main .text-destructive',
+      'main [class*="text-red"]',
+      'main [class*="border-destructive"]',
+    ].join(', ');
+
+    const nodes = document.querySelectorAll(selectors);
+    for (const el of nodes) {
+      if (el.closest(`#${BAR_ID}, #${TOAST_ID}`)) continue;
+      // 跳过隐藏节点
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+
+      const text = (el.innerText || el.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!text || seen.has(text)) continue;
+
+      const isExplicitError =
+        el.getAttribute('data-type') === 'error' ||
+        /destructive|red-/i.test(el.className || '');
+
+      if (isExplicitError || ERROR_TEXT_RE.test(text)) {
+        seen.add(text);
+        msgs.push(text);
+      }
+    }
+    return msgs;
+  }
+
+  function findNewErrorMessage(baselineErrors) {
+    const current = collectErrorMessages();
+    for (const msg of current) {
+      if (!baselineErrors.has(msg)) {
+        return msg.length > 90 ? `${msg.slice(0, 90)}…` : msg;
+      }
+    }
+    return null;
+  }
+
   function startGenerationWatch(runBtn) {
     if (!notifyEnabled) return;
     // 在点击“运行”的用户手势内顺便申请通知权限
@@ -1679,24 +1729,41 @@
     const watchId = activeGenWatchId;
     const startedAt = Date.now();
     const baselineUrls = getResultAreaMediaUrls();
+    const baselineErrors = new Set(collectErrorMessages());
     const modelName = getCurrentModelName();
     let sawLoading = false;
     let idleTicksAfterLoading = 0;
 
-    const finishWithNotify = (newUrl, isMediaSuccess) => {
+    const finishWithNotify = (status, detailText, newUrl) => {
       if (watchId !== activeGenWatchId) return;
       stopGenerationWatch();
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const title = isMediaSuccess
-        ? `图片生成完成 · ${modelName}`
-        : `生成任务结束 · ${modelName}`;
-      const body = isMediaSuccess
-        ? `耗时 ${elapsedSec} 秒，点击返回页面查看结果`
-        : `耗时 ${elapsedSec} 秒，请返回页面查看结果`;
+
+      let title;
+      let body;
+      if (status === 'success') {
+        title = `图片生成完成 · ${modelName}`;
+        body = `耗时 ${elapsedSec} 秒，点击返回页面查看结果`;
+      } else if (status === 'error') {
+        title = `⚠️ 生成失败 · ${modelName}`;
+        body = detailText
+          ? `耗时 ${elapsedSec} 秒 · ${detailText}`
+          : `耗时 ${elapsedSec} 秒，请返回页面查看失败原因`;
+      } else {
+        title = `⚠️ 生成未返回结果 · ${modelName}`;
+        body = `耗时 ${elapsedSec} 秒，可能已失败或被取消，点击查看详情`;
+      }
 
       sendDesktopNotification(title, body, newUrl || '');
-      if (!document.hidden && isMediaSuccess) {
-        showToast(`生成完成（耗时 ${elapsedSec}s）`);
+      if (!document.hidden) {
+        if (status === 'success') {
+          showToast(`生成完成（耗时 ${elapsedSec}s）`);
+        } else {
+          showToast(
+            detailText ? `生成失败：${detailText}` : `生成失败或未返回结果（${elapsedSec}s）`,
+            true
+          );
+        }
       }
     };
 
@@ -1727,15 +1794,23 @@
       }
 
       if (newlyGeneratedUrl && (!loading || Date.now() - startedAt >= 1500)) {
-        finishWithNotify(newlyGeneratedUrl, true);
+        finishWithNotify('success', '', newlyGeneratedUrl);
         return;
       }
 
-      // 若按钮从加载态恢复空闲，额外等待 1 次轮询确认图片挂载后再通知
+      // 检测到新的错误弹窗 / 告警条 / 结果区报错，立即通知失败
+      const newErr = findNewErrorMessage(baselineErrors);
+      if (newErr && !loading) {
+        finishWithNotify('error', newErr, '');
+        return;
+      }
+
+      // 若按钮从加载态恢复空闲，额外等待 1 次轮询确认图片或错误提示挂载后再通知
       if (sawLoading && !loading) {
         idleTicksAfterLoading++;
         if (idleTicksAfterLoading >= 2) {
-          finishWithNotify(null, false);
+          const finalErr = findNewErrorMessage(baselineErrors);
+          finishWithNotify(finalErr ? 'error' : 'unknown', finalErr || '', '');
         }
       }
     }, 600);
