@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         APIMart Playground 快捷键粘贴上传图片 & 跨模型暂存恢复
 // @namespace    https://apimart.ai/
-// @version      1.6.1
+// @version      1.6.2
 // @description  在 APIMart Playground（图像 / 视频 / 对话）中支持 Ctrl+V / Cmd+V 直接粘贴上传/悬停替换图片、跨模型捕获/释放提示词与参考图、悬浮按钮拖拽贴边隐藏、生成点数自动换算人民币，以及生成完成桌面通知
 // @author       SF-NX
 // @homepageURL  https://github.com/SF-NX/apimart-playground-helper
@@ -29,6 +29,7 @@
   let notifyEnabled = true;
   let activeGenWatchId = 0;
   let activeGenTimer = null;
+  let activeGenFinish = null;
 
   /**
    * 跨模型暂存快照（存于内存，切换模型不会丢失）
@@ -1623,30 +1624,54 @@
   }
 
   function isGenerationLoading(runBtn) {
-    if (runBtn && document.contains(runBtn)) {
-      const text = (runBtn.textContent || '').trim();
+    // 1. 检查运行按钮本身（若 React 重建了按钮，则兜底查找 aside 里的加载按钮）
+    const activeBtn =
+      runBtn && document.contains(runBtn)
+        ? runBtn
+        : document.querySelector('aside button[disabled], aside button .animate-spin')?.closest('button');
+
+    if (activeBtn) {
+      const text = (activeBtn.textContent || '').trim();
       if (
-        runBtn.disabled ||
-        /(生成中|运行中|排队中|处理中|提交中|generating|running|queued|loading)/i.test(
+        activeBtn.disabled ||
+        /(生成中|运行中|排队中|处理中|提交中|取消|generating|running|queued|loading|cancel)/i.test(
           text
         ) ||
-        Boolean(runBtn.querySelector('.animate-spin'))
+        Boolean(activeBtn.querySelector('.animate-spin'))
       ) {
         return true;
       }
     }
+
+    // 2. 检查右侧结果区是否仍在生成/排队中（部分模型提交后按钮会立刻恢复可点，但右侧仍在转圈）
+    const main = document.querySelector('main');
+    if (main) {
+      if (main.querySelector('.animate-spin, [role="progressbar"]')) {
+        return true;
+      }
+      const mainText = (main.innerText || '').slice(0, 600);
+      if (/(生成中|排队中|处理中|渲染中|generating|queued|processing)/i.test(mainText)) {
+        return true;
+      }
+    }
+
     return false;
   }
 
   function sendDesktopNotification(title, body, iconUrl) {
     if (!notifyEnabled) return;
-    if (!('Notification' in window) || Notification.permission !== 'granted') {
+    if (!('Notification' in window)) return;
+    if (Notification.permission !== 'granted') {
+      if (!document.hidden) {
+        showToast('桌面通知未授权，请点击悬浮栏铃铛或地址栏左侧开启通知权限', true);
+      }
       return;
     }
     try {
       const opts = {
         body,
-        tag: 'apimart-playground-gen-done',
+        // 每次使用唯一 tag，避免 Windows 通知中心静默折叠覆盖新通知
+        tag: `apimart-gen-${Date.now()}`,
         renotify: true,
       };
       if (iconUrl && /^(https?:|blob:|data:image\/)/i.test(iconUrl)) {
@@ -1664,6 +1689,7 @@
 
   function stopGenerationWatch() {
     activeGenWatchId++;
+    activeGenFinish = null;
     if (activeGenTimer) {
       clearInterval(activeGenTimer);
       activeGenTimer = null;
@@ -1767,6 +1793,8 @@
       }
     };
 
+    activeGenFinish = finishWithNotify;
+
     activeGenTimer = setInterval(() => {
       if (watchId !== activeGenWatchId) {
         clearInterval(activeGenTimer);
@@ -1805,10 +1833,10 @@
         return;
       }
 
-      // 若按钮从加载态恢复空闲，额外等待 1 次轮询确认图片或错误提示挂载后再通知
+      // 若从加载态恢复空闲，额外等待 2 次轮询确认图片或错误提示挂载后再通知
       if (sawLoading && !loading) {
         idleTicksAfterLoading++;
-        if (idleTicksAfterLoading >= 2) {
+        if (idleTicksAfterLoading >= 3) {
           const finalErr = findNewErrorMessage(baselineErrors);
           finishWithNotify(finalErr ? 'error' : 'unknown', finalErr || '', '');
         }
@@ -1816,11 +1844,182 @@
     }, 600);
   }
 
+  function extractErrorFromJson(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const candidates = [
+      obj.error?.message,
+      typeof obj.error === 'string' ? obj.error : '',
+      obj.fail_reason,
+      obj.failure_reason,
+      obj.error_message,
+      obj.detail,
+      obj.message,
+      obj.msg,
+      obj.data?.error?.message,
+      typeof obj.data?.error === 'string' ? obj.data.error : '',
+      obj.data?.fail_reason,
+      obj.data?.error_message,
+      obj.data?.message,
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) {
+        const clean = c.replace(/\s+/g, ' ').trim();
+        return clean.length > 90 ? `${clean.slice(0, 90)}…` : clean;
+      }
+    }
+    return '';
+  }
+
+  function extractImageUrlFromJson(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const walk = (val, depth = 0) => {
+      if (!val || depth > 4) return '';
+      if (typeof val === 'string') {
+        if (/^https?:\/\/.+\.(png|jpe?g|webp|gif|avif)(\?|$)/i.test(val)) {
+          return val;
+        }
+        return '';
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          const found = walk(item, depth + 1);
+          if (found) return found;
+        }
+        return '';
+      }
+      if (typeof val === 'object') {
+        for (const key of ['url', 'image_url', 'images', 'output', 'result', 'data']) {
+          if (key in val) {
+            const found = walk(val[key], depth + 1);
+            if (found) return found;
+          }
+        }
+      }
+      return '';
+    };
+    return walk(obj);
+  }
+
+  async function inspectFetchResponse(reqUrl, method, res) {
+    if (!activeGenFinish || !notifyEnabled || !isPlaygroundPage()) return;
+
+    const ct = (res.headers?.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      if (!res.ok && method === 'POST') {
+        activeGenFinish('error', `请求失败 (HTTP ${res.status})`, '');
+      }
+      return;
+    }
+
+    let json;
+    try {
+      json = await res.clone().json();
+    } catch (_) {
+      return;
+    }
+    if (!activeGenFinish) return;
+
+    // 1. HTTP 错误（如 400 / 402 余额不足 / 429 限流 / 500 服务端错误）
+    if (!res.ok) {
+      const errMsg = extractErrorFromJson(json) || `请求失败 (HTTP ${res.status})`;
+      activeGenFinish('error', errMsg, '');
+      return;
+    }
+
+    const payload = json?.data && typeof json.data === 'object' ? json.data : json;
+    const rawStatus = String(
+      payload?.status || payload?.state || payload?.task_status || ''
+    )
+      .trim()
+      .toLowerCase();
+
+    // 2. 业务错误包（如 { success: false } / { code: 400 } / { error: ... }）
+    if (
+      json?.success === false ||
+      (typeof json?.code === 'number' && json.code >= 400) ||
+      (json?.error && !rawStatus)
+    ) {
+      const errMsg = extractErrorFromJson(json) || '接口返回错误';
+      activeGenFinish('error', errMsg, '');
+      return;
+    }
+
+    // 3. 异步任务状态终态（completed / succeeded / failed / error / cancelled）
+    if (['failed', 'error', 'cancelled', 'canceled', 'timeout'].includes(rawStatus)) {
+      const errMsg = extractErrorFromJson(payload) || extractErrorFromJson(json) || `任务状态：${rawStatus}`;
+      activeGenFinish('error', errMsg, '');
+      return;
+    }
+
+    if (['completed', 'succeeded', 'finished'].includes(rawStatus)) {
+      const imgUrl = extractImageUrlFromJson(payload) || extractImageUrlFromJson(json);
+      // 延迟 350ms 等待页面把图片挂载出来，若仍无新图再直接用接口 URL 通知
+      setTimeout(() => {
+        if (activeGenFinish) {
+          activeGenFinish('success', '', imgUrl);
+        }
+      }, 350);
+    }
+  }
+
+  function installFetchMonitor() {
+    if (window.__amhFetchPatched || typeof window.fetch !== 'function') return;
+    window.__amhFetchPatched = true;
+
+    const origFetch = window.fetch;
+    window.fetch = function (...args) {
+      const p = origFetch.apply(this, args);
+
+      if (activeGenFinish && isPlaygroundPage() && notifyEnabled) {
+        const reqUrl =
+          typeof args[0] === 'string'
+            ? args[0]
+            : args[0]?.url || '';
+        const method = (
+          args[1]?.method ||
+          (typeof args[0] === 'object' ? args[0]?.method : '') ||
+          'GET'
+        ).toUpperCase();
+
+        if (
+          reqUrl &&
+          !/\.(js|css|png|jpe?g|webp|svg|woff2?|ico)(\?|$)/i.test(reqUrl) &&
+          !reqUrl.includes('/_next/')
+        ) {
+          p.then((res) => {
+            inspectFetchResponse(reqUrl, method, res);
+          }).catch((err) => {
+            if (activeGenFinish && method === 'POST') {
+              activeGenFinish(
+                'error',
+                `网络请求异常：${err?.message || '请检查网络连接'}`,
+                ''
+              );
+            }
+          });
+        }
+      }
+
+      return p;
+    };
+  }
+
   function handleDocumentClick(event) {
     if (!isPlaygroundPage() || !notifyEnabled) return;
     if (isRunButton(event.target)) {
       const runBtn = event.target.closest('button');
       if (runBtn && !runBtn.disabled) {
+        startGenerationWatch(runBtn);
+      }
+    }
+  }
+
+  function handleDocumentKeydown(event) {
+    if (!isPlaygroundPage() || !notifyEnabled) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      const buttons = Array.from(document.querySelectorAll('aside button, main button'));
+      const runBtn = buttons.find((b) => !b.disabled && isRunButton(b));
+      if (runBtn) {
         startGenerationWatch(runBtn);
       }
     }
@@ -1862,7 +2061,9 @@
     lastMouseX = null;
     lastMouseY = null;
   });
+  installFetchMonitor();
   document.addEventListener('click', handleDocumentClick, true);
+  document.addEventListener('keydown', handleDocumentKeydown, true);
   window.addEventListener('paste', handlePaste, true);
   watchRouteChange();
   ensureToolbar();

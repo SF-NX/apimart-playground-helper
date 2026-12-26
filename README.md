@@ -1,6 +1,6 @@
 # APIMart Playground 增强助手
 
-[![Version](https://img.shields.io/badge/version-1.6.1-blue.svg)](./apimart-playground-paste-image.user.js)
+[![Version](https://img.shields.io/badge/version-1.6.2-blue.svg)](./apimart-playground-paste-image.user.js)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
 为 [APIMart Playground](https://apimart.ai/playground)（图像 / 视频 / 对话）提供效率增强的油猴（Tampermonkey / Violentmonkey）脚本：支持 **快捷键粘贴上传图片**、**悬停精准替换槽位图片**、**跨模型一键捕获/释放提示词与参考图** 以及 **生成点数自动换算人民币显示**。
